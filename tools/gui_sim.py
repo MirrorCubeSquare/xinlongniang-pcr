@@ -446,8 +446,12 @@ class SimKeeper:
             d = self.download
             text = self.phase + (f"（{SZ.mb(d['done'])}/{SZ.mb(d['total'])} MB）" if d["total"] else "")
         elif self.state == READY and st is not None:
-            text = f"在：PCRCalculator {st.version or '？'}，" + self.warm_text(sim)
-        return {"state": self.state, "text": text, "reason": self.reason, "job": self.job, "missing": self.missing, "auto": self.auto,
+            text = f"在：PCRCalculator {st.version or '？'}，" + ("国服新数据它还读不了、先用旧的，" if st.newest_cn else "") + self.warm_text(sim)
+        note = ""
+        if st is not None and st.newest_cn and self.state == READY:     # 国服最新数据它读不了、退回了旧的（悬停「模拟」那一行看得到）
+            note = (f"国服最新数据（{cn_time_text(st.newest_cn)}）PCRCalculator 现在还读不了（它的反哈希表里没有这一版），"
+                    f"先用 {cn_time_text(st.cn_version)} 的数据；等 PCRCalculator 出新版，同步以后就会用上新数据。")
+        return {"state": self.state, "text": text, "reason": self.reason or note, "job": self.job, "missing": self.missing, "auto": self.auto,
                 "blocked": self.blocked(), "waited": round(self.waited), "warm": list(self.warm),
                 "checked": bool(self.update), "have": self.update.get("have", ""),
                 "cn": cn_time_text(st.cn_version) if st is not None and st.cn_version else "",

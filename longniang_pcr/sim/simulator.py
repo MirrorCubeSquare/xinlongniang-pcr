@@ -25,15 +25,27 @@ from longniang_pcr import paths
 from longniang_pcr.account.store import Account
 from longniang_pcr.sim import install
 from longniang_pcr.sim import request as R
+from longniang_pcr.sim import skip as SK
 from longniang_pcr.sim.cache import ResultCache
 from longniang_pcr.sim.gamedata import KIND_CN, MODE_CHANGE, SUMMON, GameData, read_db
 from longniang_pcr.sim.netwatch import QUIET_LIMIT, NetWatch, explain_stall
-from longniang_pcr.sim.server import Server, ServerInfo, find_exe, memory_mb, open_local, port_in_use
+from longniang_pcr.sim.server import Server, ServerInfo, find_exe, memory_mb, open_local, port_in_use, read_log
 
 READY = "在"
 PREPARING = "模拟正在准备"
 OFF = "没接模拟"
 CN_VERSION = re.compile(r"^\d{12}$")              # 国服数据版本就是时间：202611302102 = 2026-11-30 21:02
+# 国服出了新数据、PCRCalculator 却读不了（2026-12-15：prod202612111840「Rainbow table not found」，它的反哈希表里没有这一版，
+# 模拟程序一启动就退出，谁都开不了模拟）：退回它读得了的上一版国服数据接着用，等 PCRCalculator 出新版再换
+CN_UNREADABLE = re.compile(r"反哈希失败|Rainbow table not found|unhash", re.I)
+CN_FAILED_VER = re.compile(r"(?:dataVersion=prod|数据库 prod)(\d{12})")
+PIN_FILE = "sim_data_pin.json"                     # 退回旧数据的记录（运行目录里）：同一个模拟程序，隔 PIN_RETRY 才再试最新的
+PIN_RETRY = 24 * 3600.0                            # 模拟程序换了版本马上再试；没换的话一天试一次（每试一次它要白下一份数据库、多等十几秒）
+# 它读不了的那一版，下载下来标成 invalid 留着（每试一次留一份，2026-12-15 真机一份 43 MB）：在新龙娘pcr 自己的运行目录里就清掉
+BAD_DOWNLOAD = r"prod{ver}\.db\.download-[0-9A-Za-z]+\.invalid-[0-9A-Za-z]+-[0-9A-Za-z]+\.tmp"
+# 这台电脑上一份旧的国服数据都没有（新装的、模拟程序从没开成过）时退回这一版：训练数据就是在这一版上训练的，
+# PCRCalculator 2.11.1 读得了；本机没有的话它自己去下（会多等一会儿）
+KNOWN_GOOD_CN = "202611302102"
 DEFAULT_VERSION_DATA = {"useJP": False}           # 只改「用国服数据」这一项，别的（日服角色数据版本、取最新国服数据）用模拟程序自己的默认
 MEMO_MAX = 200_000                                # 内存里记多少场结果（再多就清掉重记）
 RETRY_WAITS = (3.0, 7.0, 15.0)                    # 模拟程序一时没回答（训练里每半小时左右有一次 WinError 10060）：隔这么久重发，三次都不通才算它出问题
@@ -66,6 +78,7 @@ class SimStatus:
     owner_pid: int = 0                            # 开它的那个进程（新龙娘pcr 的窗口或者单独跑的子程序）
     version: str = ""                             # PCRCalculator 的版本（例 2.11.1；认不出是空的）
     warm: str = ""                                # 热身过的账号数据和游戏数据（一样就不用再热身）
+    newest_cn: str = ""                           # 国服最新的数据它读不了、退回了旧的：最新的那一版（空 = 没退）
 
 
 @dataclass(frozen=True)
@@ -235,6 +248,17 @@ def cn_time_text(version: str) -> str:
     return f"{v[0:4]}-{v[4:6]}-{v[6:8]} {v[8:10]}:{v[10:12]}" if CN_VERSION.match(v) else v
 
 
+def data_key_of(versions: list[str]) -> str:
+    """这次加载的几版数据拼成一个键（模拟结果缓存、热身、训练记录都用它认「是不是同一份数据」）。
+    2026-12-15：模拟程序日志里几版数据谁先写不固定（同时加载，谁先好谁先写；固定国服版本启动时也会换顺序），
+    按出现先后拼，同一份数据会拼出两种键：缓存里明明有却查不到、热身白做一遍。改成固定的顺序：
+    日服的（角色、首领）从大到小在前，国服的在后——和以前训练数据里记的写法一样，已有的缓存和训练记录多半还对得上。"""
+    vs = [str(v) for v in versions]
+    jp = sorted((v for v in vs if not CN_VERSION.match(v)), key=lambda v: (len(v), v), reverse=True)
+    cn = sorted((v for v in vs if CN_VERSION.match(v)), key=lambda v: (len(v), v), reverse=True)
+    return ",".join(jp + cn)
+
+
 def default_cache_dir() -> Path:
     """模拟程序的数据缓存（它自己下载的游戏数据和资源）默认放在新龙娘pcr 自己的运行目录里，不和桌面版的混。"""
     return paths.runtime_dir() / "pcrcalc_data"
@@ -247,6 +271,7 @@ class Simulator:
         self.cfg = dict(cfg.get("sim") or {})
         self.log = log
         self._snapshot_dir = snapshot_dir or paths.PROJECT_ROOT / "data" / "gamedata"
+        self.skip_root = paths.PROJECT_ROOT            # 「模拟不了的人」清单（sim/skip.py）在这下面：热身不打他们（自测时改）
         self._server_log = server_log
         self.status = SimStatus()
         self.server: Server | None = None
@@ -292,26 +317,38 @@ class Simulator:
         _kill_leftover(self.state_file)
         persistent = str(self.cfg.get("persistent_data_path") or default_cache_dir())
         Path(persistent).mkdir(parents=True, exist_ok=True)
-        try:
-            self.server = Server(info, "127.0.0.1", int(self.cfg.get("port") or 18200), self._server_log or paths.logs_dir() / "sim_server.log",
-                                 version_data=self.cfg.get("version_data") or DEFAULT_VERSION_DATA, persistent_path=persistent)
-            self.server.start()
-        except OSError as e:
-            return self._off(f"模拟程序启动不了：{e}", load_snapshot=True)
+        base_vd = dict(self.cfg.get("version_data") or DEFAULT_VERSION_DATA)
+        pin = self._read_pin(info.identity, base_vd)
+        newest = ""
+        if pin:                                       # 上次最新的国服数据它读不了：直接用上次退回的那一版，不再白等一次
+            newest = pin["bad"]
+            self._say(f"国服最新数据（{cn_time_text(newest)}）PCRCalculator 还读不了，接着用 {cn_time_text(pin['pin'])} 的数据")
+        failed = self._launch(info, persistent, self._pinned(base_vd, pin["pin"]) if pin else base_vd, tick)
+        if failed and not pin and self._may_pin(base_vd):
+            bad, back = self._unreadable_cn(), ""
+            if bad:
+                self._drop_bad_download(persistent, bad)
+                back = self._fallback_cn(persistent, bad)
+            if bad and back:                         # 最新的国服数据它读不了：退回上一版，这次接着用（不让模拟程序一直开不了）
+                self._say(f"国服最新数据（{cn_time_text(bad)}）PCRCalculator 现在还读不了（它的反哈希表里没有这一版，要等 PCRCalculator 出新版），"
+                          f"先用 {cn_time_text(back)} 的数据接着跑")
+                newest = bad
+                failed = self._launch(info, persistent, self._pinned(base_vd, back), tick)
+                if failed:                            # 退回的那一版也没开成（比如本机没有、又没下下来）：不记，下次照常先试最新的
+                    failed = (f"国服最新数据（{cn_time_text(bad)}）PCRCalculator 现在还读不了，退回 {cn_time_text(back)} 的数据也没开成："
+                              "等 PCRCalculator 出新版（新龙娘pcr 会自动同步）。\n" + failed)
+                else:
+                    self._write_pin(info.identity, bad, back)
+            elif bad:
+                failed += (f"\n国服最新数据（{cn_time_text(bad)}）PCRCalculator 现在还读不了，这台电脑上也没有它读得了的旧国服数据可以退回："
+                           "等 PCRCalculator 出新版（新龙娘pcr 会自动同步）。")
+        if failed:
+            return self._off(failed, load_snapshot=True)
         version = install.version_of(info.folder)
-        self.status = SimStatus(PREPARING, "第一次要加载数据", self.server.port, self.server.proc.pid, program=info.identity, owner=True,
-                                owner_pid=os.getpid(), version=version)
-        self._write_state()
-        if not self.server.wait_ready(float(self.cfg.get("ready_timeout") or 900), tick):
-            why = "中途退出了" if not self.server.alive() else "等了太久还没准备好"
-            tail, reason = self.server.log_tail(5), self.server.log_reason()
-            self.stop()
-            return self._off(f"模拟程序{why}。" + (f"它说：{reason}\n" if reason else "") +
-                             f"日志最后几行（完整的在 logs\\sim_server.log）：\n{tail}", load_snapshot=True)
         versions = self.server.data_versions()
         cn = next((v for v in versions if CN_VERSION.match(v)), "")
         self.status = SimStatus(READY, "", self.server.port, self.server.proc.pid, self.server.ready_seconds, versions, cn,
-                                info.identity, owner=True, owner_pid=os.getpid(), version=version)
+                                info.identity, owner=True, owner_pid=os.getpid(), version=version, newest_cn=newest if newest != cn else "")
         self.gamedata = self._load_gamedata(cn, persistent)
         if self.gamedata is None:
             self.stop()
@@ -319,6 +356,108 @@ class Simulator:
         self._write_state()
         self._say(f"模拟程序准备好了（{self.server.ready_seconds} 秒，国服数据 {cn_time_text(cn)}）")
         return True
+
+    def _launch(self, info: ServerInfo, persistent: str, version_data: dict[str, Any], tick: Callable[[float], None] | None) -> str:
+        """开模拟程序、等它准备好。好了返回空字符串；没好返回原因（模拟程序已经关掉，日志还在）。"""
+        try:
+            self.server = Server(info, "127.0.0.1", int(self.cfg.get("port") or 18200), self._server_log or paths.logs_dir() / "sim_server.log",
+                                 version_data=version_data, persistent_path=persistent)
+            self.server.start()
+        except OSError as e:
+            return f"模拟程序启动不了：{e}"
+        self.status = SimStatus(PREPARING, "第一次要加载数据", self.server.port, self.server.proc.pid, program=info.identity, owner=True,
+                                owner_pid=os.getpid(), version=install.version_of(info.folder))
+        self._write_state()
+        if self.server.wait_ready(float(self.cfg.get("ready_timeout") or 900), tick):
+            return ""
+        why = "中途退出了" if not self.server.alive() else "等了太久还没准备好"
+        tail, reason = self.server.log_tail(5), self.server.log_reason()
+        self._failed_log = self.server.log_file       # 关掉以后还要看它的日志（是不是国服数据读不了）
+        self.stop()
+        return f"模拟程序{why}。" + (f"它说：{reason}\n" if reason else "") + f"日志最后几行（完整的在 logs\\sim_server.log）：\n{tail}"
+
+    # ---------------------------------------------------------------- 国服最新数据它读不了：退回上一版
+    @staticmethod
+    def _may_pin(base_vd: dict[str, Any]) -> bool:
+        """设置里自己指定了国服数据版本（不取最新的）就不替它退。"""
+        return base_vd.get("useLatestProd", True) is not False and not base_vd.get("useJP")
+
+    @staticmethod
+    def _pinned(base_vd: dict[str, Any], ver: str) -> dict[str, Any]:
+        return {**base_vd, "useLatestProd": False, "BossVersionCN": int(ver)}
+
+    def _unreadable_cn(self) -> str:
+        """模拟程序的日志里是不是「国服数据库读不了（反哈希失败）」：是就返回读不了的那一版，不是返回空。"""
+        log = getattr(self, "_failed_log", None)
+        try:
+            text = read_log(log) if log is not None else ""
+        except OSError:
+            return ""
+        if not CN_UNREADABLE.search(text):
+            return ""
+        m = CN_FAILED_VER.search(text)
+        return m.group(1) if m else ""
+
+    def _fallback_cn(self, persistent: str, bad: str) -> str:
+        """退回哪一版：比读不了的那一版旧的里面最新的——先找它自己缓存里有数据库的（prod<版本>.db），
+        再找游戏资料快照有的（它会自己去下那一版），本机都没有就用 KNOWN_GOOD_CN（也比读不了的那一版旧才用）。都不行返回空。"""
+        def older(names: list[str], pat: str) -> list[str]:
+            return sorted((m.group(1) for n in names if (m := re.fullmatch(pat, n)) and m.group(1) < bad), reverse=True)
+        try:
+            cached = older([f.name for f in Path(persistent).iterdir()], r"prod(\d{12})\.db")
+        except OSError:
+            cached = []
+        try:
+            snaps = older([f.name for f in self._snapshot_dir.iterdir()], r"cn_(\d{12})\.json")
+        except OSError:
+            snaps = []
+        known = [KNOWN_GOOD_CN] if CN_VERSION.match(KNOWN_GOOD_CN or "") and KNOWN_GOOD_CN < bad else []
+        return (cached or snaps or known or [""])[0]
+
+    def _drop_bad_download(self, persistent: str, bad: str) -> None:
+        """它读不了的那一版：下载下来、标成 invalid 留着的那份（BAD_DOWNLOAD）没有用了，每试一次又多一份。
+        数据文件夹在新龙娘pcr 自己的运行目录里（默认就是）才清；设置里指到别处（比如桌面版 PCRCalculator 自己的数据文件夹）不动。"""
+        try:
+            root = Path(persistent).resolve()
+            root.relative_to(paths.runtime_dir().resolve())
+        except (OSError, ValueError):
+            return
+        pat = re.compile(BAD_DOWNLOAD.format(ver=re.escape(bad)))
+        freed = 0
+        try:
+            for f in list(root.iterdir()):
+                if pat.fullmatch(f.name) and f.is_file():
+                    size = f.stat().st_size
+                    f.unlink()
+                    freed += size
+        except OSError:
+            pass
+        if freed:
+            self._say(f"清掉了它读不了的那一版下载下来的数据库（{freed / 1048576:.0f} MB，留着没有用）")
+
+    @property
+    def _pin_file(self) -> Path:
+        return paths.runtime_dir() / PIN_FILE
+
+    def _read_pin(self, program: str, base_vd: dict[str, Any]) -> dict[str, Any] | None:
+        """上次退回旧数据的记录还算数（同一个模拟程序、没过 PIN_RETRY）就返回它；模拟程序换了版本、过了时间：再试一次最新的。"""
+        if not self._may_pin(base_vd):
+            return None
+        try:
+            d = json.loads(self._pin_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        ok = (isinstance(d, dict) and d.get("program") == program and CN_VERSION.match(str(d.get("pin", "")))
+              and CN_VERSION.match(str(d.get("bad", ""))) and time.time() - float(d.get("at") or 0) < PIN_RETRY)
+        return d if ok else None
+
+    def _write_pin(self, program: str, bad: str, back: str) -> None:
+        try:
+            self._pin_file.parent.mkdir(parents=True, exist_ok=True)
+            self._pin_file.write_text(json.dumps({"program": program, "bad": bad, "pin": back, "at": time.time(),
+                                                  "when": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
 
     def _read_state(self) -> dict[str, Any] | None:
         try:
@@ -357,7 +496,8 @@ class Simulator:
         probe.proc = None
         self.status = SimStatus(READY, "", int(d["port"]), d.get("pid"), d.get("ready_seconds"), list(d.get("data_versions") or []),
                                 str(d.get("cn_version") or ""), str(d.get("program") or ""), owner=False,
-                                owner_pid=int(d.get("owner_pid") or 0), version=str(d.get("version") or ""), warm=str(d.get("warm") or ""))
+                                owner_pid=int(d.get("owner_pid") or 0), version=str(d.get("version") or ""), warm=str(d.get("warm") or ""),
+                                newest_cn=str(d.get("newest_cn") or ""))
         persistent = str(self.cfg.get("persistent_data_path") or default_cache_dir())
         self.gamedata = self._load_gamedata(self.status.cn_version, persistent)    # 快照旧了（比如没有 EX 的主属性、词条）就从数据库重读
         if self.gamedata is None:
@@ -443,7 +583,7 @@ class Simulator:
 
     # ---------------------------------------------------------------- 模拟
     def data_key(self) -> str:
-        return ",".join(self.status.data_versions)
+        return data_key_of(self.status.data_versions)
 
     def account_fp(self, account: Account) -> str:
         """账号数据的指纹（训练数据记着它：账号变了，训练数据算过期）。"""
@@ -596,7 +736,11 @@ class Simulator:
 
     # ---------------------------------------------------------------- 热身
     def warm_key(self, account: Account) -> str:
-        return f"{self.status.program}|{self.data_key()}|{self._account_fp(account)}"
+        key = f"{self.status.program}|{self.data_key()}|{self._account_fp(account)}"
+        skip = sorted(SK.load(self.skip_root))
+        if skip:                                    # 「模拟不了的人」清单变了（有人又模拟得了了）：要重新热身
+            key += "|skip" + hashlib.sha256(json.dumps(skip).encode("utf-8")).hexdigest()[:8]
+        return key
 
     def warm_battles(self, account: Account, difficulty: int) -> list[R.Battle]:
         """热身第一轮要打的战斗（没放出来的召唤、变身后面还会换一关再试，不在这里面）。"""
@@ -618,8 +762,9 @@ class Simulator:
 
     def _warm_ctx(self, account: Account, difficulty: int) -> "_WarmCtx":
         gd = self.gamedata
+        skip = set(SK.load(self.skip_root))           # 模拟不了的人不打：一个新角色的资源下不下来，不能把热身（整个工具）卡住
         units = sorted(set(account.units) | {u for u in gd.npc if u in gd.units})
-        units = [u for u in units if u in account.units or u in gd.npc]
+        units = [u for u in units if (u in account.units or u in gd.npc) and u not in skip]
         mine = [q.id for kind in ("normal", "extreme", "boss") for area in range(1, 6) for q in gd.quests_for(kind, area, difficulty)]
         quests = sorted(gd.quests)
         if not units or not quests:

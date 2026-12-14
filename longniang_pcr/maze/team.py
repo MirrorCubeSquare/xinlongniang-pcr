@@ -37,6 +37,10 @@ SORT_TAPS = 3
 IME_TAPS = 2
 EMPTY_WAITS = 3
 WIPE_WAITS = 6              # 翻队伍页签：点了以后最多等这么多眼
+START_FAILS = 3             # 点了「战斗开始」还停在编队上（没开打）：最多这么多次，再多就停（2026-12-14 排查包 112058：转了 50 分钟）
+BACK_TAPS = 6               # 首领战翻回队伍 1：最多点这么多下
+BACK_SETTLE = 1.5           # 点了「回上一队」以后这么久之内画面上还是原来那一队：当成还没翻过去，等一等，不再点
+                            # （翻过去了再点一下，在队伍 1 上同一个位置是「取消」）
 KEEP_LOOKS = 2              # 「普通战斗不换队」：成员栏数出来不到 5 个人时再看这么多眼（对话框刚弹出来，成员栏可能还没画全）
 
 
@@ -101,6 +105,8 @@ def reset(ctx: Ctx) -> None:
     ctx.services.pop("wiped", None)
     ctx.services.pop("unit_info", None)
     ctx.services.pop("boss_pool", None)
+    ctx.services.pop("boss_from1", None)
+    ctx.services.pop("boss_back", None)
 
 
 # ---------------------------------------------------------------- 队伍编组
@@ -113,6 +119,7 @@ def on_team(ctx: Ctx, seen: Seen) -> None:
         return None
     if s.fight is None:
         halt(ctx, seen, "team_without_battle", "到了「队伍编组」，但不知道这是哪一场战斗（前面的步骤没看到），停下")
+    ctx.services.pop("ready_tap", None)          # 编队窗口出来了：「挑战」点成了（见 battle.on_ready）
     ts: TeamScreen = ctx.eyes.team(seen.img)
     ctx.keep_going()                             # 在这一页上要点很多下，原地不动由下面各自的上限管
     if ts.ime:
@@ -122,6 +129,9 @@ def on_team(ctx: Ctx, seen: Seen) -> None:
     eb = ctx.services.get("equip_back")
     if eb is not None and eb.get("dir") and ts.boss_tab and eb.get("fight") is s.fight:
         return _equip_back(ctx, seen, ts, eb)
+    _check_start(ctx, seen, ts)
+    if ts.boss_tab and not _from_team1(ctx, seen, ts):
+        return None
     ed, fresh = _edit(ctx, ts.boss_tab)
     if fresh:
         # 卡的编号刚清零：上面那一眼里的编号还是上一场的，照它记名单的话，后面按新编号找卡会点到别人头上
@@ -142,6 +152,58 @@ def on_team(ctx: Ctx, seen: Seen) -> None:
         return None
     _finish(ctx, seen, ts, ed, fill)
     return None
+
+
+def _check_start(ctx: Ctx, seen: Seen, ts: TeamScreen) -> None:
+    """上一步点了「战斗开始」，画面还是队伍编组（没开打）：记一次。首领战接下来从队伍 1 起三队重新核对
+    （reset 已经清掉了 boss_from1，见 _from_team1）；连着 START_FAILS 次都没开打就停下，不在这里一直转
+    （2026-12-14 排查包 112058：队伍 1 是空的，点「战斗开始」开不了打，工具一直重编队伍 3，转了 50 分钟才因为点击次数到上限停下）。"""
+    f = ctx.state.fight
+    sp = ctx.services.pop("start_pressed", None)
+    if sp is None or sp.get("fight") is not f or sp.get("attempt") != f.attempt or ctx.came_from != "dlg_team":
+        return
+    sf = ctx.services.get("start_fails")
+    n = sf["n"] + 1 if sf is not None and sf.get("fight") is f and sf.get("attempt") == f.attempt else 1
+    ctx.services["start_fails"] = {"fight": f, "attempt": f.attempt, "n": n}
+    ctx.log.event("start_failed", n=n, boss_tab=ts.boss_tab, members=sum(1 for m in ts.members if m is not None))
+    if n >= START_FAILS:
+        halt(ctx, seen, "team_start_failed", f"点了 {n} 次「战斗开始」都没开打（每次都把队伍重新核对、编过一遍），停下")
+    if ts.boss_tab:
+        ctx.log.say(f"      点了「战斗开始」还停在队伍编组上（第 {n} 次）：多半有一队没编好（比如队伍 1 是空的）。从队伍 1 起三队重新核对一遍再开打。")
+    else:
+        ctx.log.say(f"      点了「战斗开始」还停在队伍编组上（第 {n} 次）：这一队重新核对一遍再开打。")
+
+
+def _from_team1(ctx: Ctx, seen: Seen, ts: TeamScreen) -> bool:
+    """首领战这一次编队要从队伍 1 编起。编队窗口不在队伍 1 上、这一次又还没编过队伍 1（比如点「挑战」的那一下补点落在了刚弹出的窗口上，
+    一下翻到了队伍 2——2026-12-14 排查包 112058）：先用左边那个「回上一队」翻回队伍 1，返回 False（这一步只翻页）。
+    在队伍 1 上、或者这一次已经从队伍 1 编过来了：返回 True，照常编。"""
+    f = ctx.state.fight
+    if ts.boss_tab == 1:
+        ctx.services["boss_from1"] = f
+        ctx.services.pop("boss_back", None)
+        return True
+    if ctx.services.get("boss_from1") is f:
+        return True
+    bb = ctx.services.get("boss_back")
+    now = time.time()
+    if bb is not None and bb.get("tab") == ts.boss_tab and now - bb["at"] < BACK_SETTLE:
+        ctx.keep_going()                         # 刚点了「回上一队」，画面还没翻过去：等一等，不再点
+        ctx.r.pause(0.3)
+        return False
+    taps = (bb or {}).get("taps", 0) + 1
+    if taps > BACK_TAPS:
+        halt(ctx, seen, "team_back_stuck", "首领战的编队窗口不在队伍 1 上，点「回上一队」点了好几次都翻不回去，停下")
+    if taps == 1:
+        ctx.log.say(f"      首领战的编队窗口停在队伍 {ts.boss_tab} 上，这一次还没编过队伍 1：先翻回队伍 1，从队伍 1 编起"
+                    "（三队都要编，队伍 1 空着点「战斗开始」开不了打）。")
+        ctx.log.event("team_back_to_1", tab=ts.boss_tab)
+    ctx.services["boss_back"] = {"tab": ts.boss_tab, "at": now, "taps": taps}
+    ctx.services.pop("edit", None)
+    ctx.keep_going()
+    ctx.r.tap(seen, BOX["team.cancel"], f"队伍{ts.boss_tab - 1}（从队伍 1 编起：先往回翻）")
+    ctx.r.pause(BEAT + 0.3)
+    return False
 
 
 def _teams_wanted(ctx: Ctx) -> int | None:
@@ -1069,6 +1131,7 @@ def _start_battle(ctx: Ctx, seen: Seen, boss_tab: int, members: int) -> None:
     if ctx.r.tap(seen, BOX["team.start"], label) != "changed":
         f.started = time.time()
         reset(ctx)
+        ctx.services["start_pressed"] = {"fight": f, "attempt": f.attempt}    # 下一眼还是队伍编组 = 没开打（见 _check_start）
         ctx.r.wait_leave(seen.page)
 
 

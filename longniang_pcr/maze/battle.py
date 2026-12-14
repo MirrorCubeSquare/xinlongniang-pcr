@@ -42,6 +42,10 @@ HP_DROP = 0.25              # 两次读数之间掉了总血量的这么多以�
 HP_UP = 0.02
 HP_NEAR = 0.10              # 「差不多」= 相差不到总血量的这么多
 ENEMY_TRIES = 2
+READY_WAIT = 4.0            # 点了「挑战」以后编队窗口这么久还没出来，才补点一下。窗口弹出来的那一下会闪过别的画面：以前一闪就当点成了，
+                            # 回来看还是「战斗准备」就隔一秒多补点，补的那一下落在刚弹出的编队窗口右下角——首领战那里是「队伍2」，
+                            # 一下翻到队伍 2，队伍 1 漏编（2026-12-14 排查包 112058）；普通战那里是「战斗开始」
+READY_TAPS = 3              # 「挑战」最多点这么多下，编队窗口还是不出来就停
 WIN_WAITS = 3
 
 
@@ -74,7 +78,21 @@ def on_ready(ctx: Ctx, seen: Seen) -> None:
         halt(ctx, seen, "relics_unsure", f"要开打了，但遗物清单拿不准（地图上写着 {s.hud.relics} 件，我记的是 {len(s.relics)} 件"
              + ("，接手以后还没核对过" if s.took_over and not s.relics_seen else "") + "），停下")
     team.reset(ctx)
-    tap_key(ctx, seen, "ready.fight", "挑战")
+    rt = ctx.services.get("ready_tap")
+    if rt is not None and (rt["fight"] is not f or rt["attempt"] != f.attempt):
+        rt = None
+    now = time.time()
+    if rt is not None and now - rt["at"] < READY_WAIT:
+        ctx.keep_going()                         # 刚点过「挑战」：等编队窗口出来，不补点
+        ctx.r.pause(0.3)
+        return
+    n = rt["n"] + 1 if rt is not None else 1
+    if n > READY_TAPS:
+        halt(ctx, seen, "ready_no_team", f"「挑战」点了 {READY_TAPS} 下，每下等 {READY_WAIT:.0f} 秒，编队窗口都没出来，停下")
+    ctx.services["ready_tap"] = {"fight": f, "attempt": f.attempt, "at": now, "n": n}
+    if n > 1:
+        ctx.keep_going()
+    tap_key(ctx, seen, "ready.fight", "挑战" if n == 1 else f"挑战（第 {n} 下：上一下点了 {READY_WAIT:.0f} 秒编队窗口还没出来）")
 
 
 def _guess_fight(ctx: Ctx, seen: Seen) -> Fight:

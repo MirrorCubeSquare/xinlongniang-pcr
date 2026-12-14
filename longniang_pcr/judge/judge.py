@@ -38,6 +38,7 @@ from longniang_pcr.judge.answers import BATTLE_CN, Choice, TeamAnswer
 from longniang_pcr.judge.onet import Budget, Shooter as _Shooter, full_one, quick_one
 from longniang_pcr.judge.prior import CHOICE_BASE_W, UNIT_ORDER_W, Priors
 from longniang_pcr.judge.search import SEEDS, Evaluator, QuestInfo, Situation, Team, norm
+from longniang_pcr.sim import skip as SK
 from longniang_pcr.sim.simulator import SimDown, SimNet
 
 # 画面上的敌人名 → 数据库里的名字（黎明界的「装置」在数据库里叫「·遗物」）。都是游戏里的名字对照，实机核对时再看。
@@ -88,6 +89,7 @@ class Judge:
         self.gd = None
         self.priors: Priors | None = None
         self.units: dict[int, str] = {}
+        self.skip: frozenset[int] = frozenset()        # PCRCalculator 模拟不了的人（训练更新试打过；sim/skip.py）：不认、不算、不用
         self.relics: dict[int, dict[str, Any]] = {}
         self.hello: dict[str, Any] = {}
         self.evs: dict[tuple, Evaluator] = {}
@@ -107,7 +109,8 @@ class Judge:
         if not self.sim.ready:
             raise JudgeDown(f"没接模拟（{self.sim.status.reason}），也还没有训练数据：编队只问判断模块，这一项做不了")
         self.gd = self.sim.gamedata
-        self.units = {u.id: u.name for u in self.gd.units.values() if u.playable or u.id in self.gd.npc}
+        self.skip = frozenset(SK.load(self.root))
+        self.units = {u.id: u.name for u in self.gd.units.values() if (u.playable or u.id in self.gd.npc) and u.id not in self.skip}
         self.relics = {r.id: {"名字": r.name, "系列": self.gd.marks.get(r.mark, ""), "标记": r.mark_count, "星": relic_star(r)}
                        for r in self.gd.relics.values()}
         if self.priors is None:
@@ -177,9 +180,16 @@ class Judge:
         relics = [r for r in s.relics if isinstance(r, int)]
         coins = s.hud.coins if getattr(s.hud, "coins", None) is not None else self.start_coins
         lent = getattr(s, "borrowed", None) or ()
+        if self.skip:                                   # 模拟不了的人：名单里不算他（拼请求时也不带他，免得整批请求出错、卡住）
+            lent = [u for u in lent if u not in self.skip]
+            roster = [u for u in (s.roster if roster is None else roster) if u not in self.skip]
         if self.priors is not None:
             self.priors.set_lent(lent)
         return Situation.of(s.roster if roster is None else roster, relics, coins, self.difficulty, lent)
+
+    def _pool(self, owned: list[int], o: Any, roster: Iterable[int]) -> tuple[int, ...]:
+        """印记能给的人（去掉模拟不了的）。"""
+        return tuple(u for u in P.pool(self.gd, owned, o, roster) if u not in self.skip)
 
     def _quest_info(self, ids: Iterable[int]) -> dict[int, QuestInfo]:
         return {q: QuestInfo(q, self.gd.quests[q].kind == "boss", sum(e.hp for e in self.gd.quests[q].enemies)) for q in ids}
@@ -597,7 +607,7 @@ class Judge:
         if len(valid) == 1 or any(not isinstance(r, int) for r in s.relics):
             return Choice(valid[0][0], by="默认", reason=f"只认出一个{what}选项，或者手里的遗物有没读出编号的，没法模拟", seconds=0.0)
         owned = list(getattr(self.account, "units", {}) or {})
-        specs = [C.MarkSpec(o.pick, o.count, tuple(P.pool(self.gd, owned, o, s.roster)), o.describe()) for _i, o in valid]
+        specs = [C.MarkSpec(o.pick, o.count, self._pool(owned, o, s.roster), o.describe()) for _i, o in valid]
         budget = self._budget(limit, t0)
         with self._live():
             ctx = self._ctx(s)
@@ -645,7 +655,7 @@ class Judge:
                     self._queue.remove(k)
             self._marks.clear()
         owned = list(getattr(self.account, "units", {}) or {})
-        specs = [C.MarkSpec(o.pick, o.count, tuple(P.pool(self.gd, owned, o, s.roster)), o.describe()) for o in MARK_TILE]
+        specs = [C.MarkSpec(o.pick, o.count, self._pool(owned, o, s.roster), o.describe()) for o in MARK_TILE]
         run = C.MarkRun(self._ctx(s), specs, rng_seed=_stable("base", tuple(s.roster)))
         st = _MarkPre(spec, run, tuple(f"{P.ELEMENTS[o.value - 1]}属性的随机印记×3" for o in MARK_TILE))
         with self._queue_lock:

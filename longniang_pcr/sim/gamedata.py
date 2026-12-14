@@ -15,10 +15,11 @@ from pathlib import Path
 KINDS = {1: "normal", 2: "extreme", 3: "boss"}          # labyrinth_quest_data.quest_type
 KIND_CN = {"normal": "普通战斗", "extreme": "极难战斗", "boss": "首领战"}
 SNAPSHOT_FORMAT = 2
-EX_FORMAT = 7                                     # 资料读法的版本（旧快照低于它就重读数据库）：2 = 特别装备主属性、词条、强化上限都读了；3 = 公会成员；4 = 公主庆典角色；
+EX_FORMAT = 8                                     # 资料读法的版本（旧快照低于它就重读数据库）：2 = 特别装备主属性、词条、强化上限都读了；3 = 公会成员；4 = 公主庆典角色；
                                                   # 5 = 公会成员按公会名对（黎明界的公会编号和游戏公会表的编号不是同一套，2026-12-03 用户指出对错了）；
                                                   # 6 = 公主庆典（fes）角色照游戏自己的表 labyrinth_unit_highlighting（2026-12-03 用户：开局没有 fes 角色）；
-                                                  # 7 = 会召唤、会变身的技能，带战斗技能的遗物（热身要把它们都放一遍，见 sim/simulator.py 的热身）
+                                                  # 7 = 会召唤、会变身的技能，带战斗技能的遗物（热身要把它们都放一遍，见 sim/simulator.py 的热身）；
+                                                  # 8 = 每个角色的资料指纹（训练更新比「谁变了」，2026-12-14）
 FES_FALLBACK = (106801, 107101, 106101, 107001)   # 旧快照没有那张表时：菈比莉斯塔、克莉丝提娜、矛依未、似似花 + 18 开头的 + 按扭蛋说明推的
 SUMMON, MODE_CHANGE = 15, 14                      # skill_action.action_type：召唤、变身（PCRCalculator 的 eActionType.SUMMON / MODE_CHANGE）
 MODE_RELEASE = 3                                  # 变身的 action_detail_1 = 3 是「解除变身」，不读新资源
@@ -146,6 +147,8 @@ class GameData:
     lazy: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)              # 玩家角色 → ((SUMMON / MODE_CHANGE, 技能编号), …)
     enemy_lazy: dict[int, tuple[tuple[int, int, int], ...]] = field(default_factory=dict)   # 关卡 → ((敌人模型编号, SUMMON / MODE_CHANGE, 技能编号), …)
     skill_relics: tuple[int, ...] = ()            # 效果里有战斗技能的遗物：带着它们打，模拟程序会多加一个看不见的「迷宫效果用敌人」（模型 299900）
+    # 每个角色的资料指纹（训练更新用，见 unit_fingerprints）：角色 → {部分: 摘要}。旧快照没有（空）
+    fp: dict[int, dict[str, str]] = field(default_factory=dict)
 
     def fes_units(self) -> frozenset[int]:
         """公主庆典（fes）角色。有游戏自己的表就照表；旧快照没有时，用 4 个手写的限定角色 + 18 开头的（公主版、双人三人）+ 按扭蛋说明推的。"""
@@ -201,7 +204,8 @@ class GameData:
              "ex_slots": {str(k): list(v) for k, v in self.ex_slots.items()}, "ex_format": self.ex_format,
              "lazy": {str(k): [list(x) for x in v] for k, v in self.lazy.items()},
              "enemy_lazy": {str(k): [list(x) for x in v] for k, v in self.enemy_lazy.items()},
-             "skill_relics": list(self.skill_relics)}
+             "skill_relics": list(self.skill_relics),
+             "fp": {str(k): dict(v) for k, v in self.fp.items()}}
         return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
 
     @classmethod
@@ -237,7 +241,8 @@ class GameData:
                    ex_format=int(d.get("ex_format", 0) or 0),
                    lazy={int(k): tuple((int(a), int(b)) for a, b in v) for k, v in d.get("lazy", {}).items()},
                    enemy_lazy={int(k): tuple((int(a), int(b), int(c)) for a, b, c in v) for k, v in d.get("enemy_lazy", {}).items()},
-                   skill_relics=tuple(int(r) for r in d.get("skill_relics", ())))
+                   skill_relics=tuple(int(r) for r in d.get("skill_relics", ())),
+                   fp={int(k): {str(a): str(b) for a, b in v.items()} for k, v in (d.get("fp") or {}).items()})
 
     def ex_complete(self) -> bool:
         """特别装备是按现在这一版读的（主属性、词条都有）。旧快照里没有 EX、或者只有名字和种类：数据库在就该重读。"""
@@ -272,9 +277,109 @@ def read_db(db: Path, version: str) -> GameData:
                         talent_nodes=_talent_nodes(c), master_nodes=_master_nodes(c), mastery_ids=_mastery_ids(c),
                         talent_bonus=_talent_bonus(c), master_bonus=_master_bonus(c), ex_items=_ex_items(c), ex_slots=_ex_slots(c),
                         ex_format=EX_FORMAT, festival=_festival(c, units), fes=_fes(c),
-                        lazy=lazy, enemy_lazy=enemy_lazy, skill_relics=_skill_relics(c))
+                        lazy=lazy, enemy_lazy=enemy_lazy, skill_relics=_skill_relics(c), fp=unit_fingerprints(c))
     finally:
         c.close()
+
+
+# ---------------------------------------------------------------- 每个角色的资料指纹（训练更新：比出「谁变了」）
+# 2026-12-14 用户同意照「训练第三版：终检报告和更新方案」做：每个角色记一个资料指纹，新旧一比分出新来的人、资料改了的人、没变的人。
+# 按部分分开记：一次大更新里全体角色都变了的那一部分（比如品级 39 补了装备），算「全体都变了」，不当成个别人改了（单人分是相对的）。
+FP_PARTS = ("base", "skills", "ue", "six", "ex", "npc", "promo")
+FP_CN = {"base": "属性", "skills": "技能", "ue": "专武", "six": "六星", "ex": "EX 槽", "npc": "NPC 练度", "promo": "品级和装备"}
+UNIT_BATTLE_COLS = ("atk_type", "motion_type", "move_speed", "normal_atk_cast_time", "search_area_width")
+FP_SKIP_COLS = frozenset({"name", "description", "icon_type", "level_up_disp", "equipment_name", "sale_price", "craft_flg",
+                          "enable_donation", "require_level", "equipment_enhance_point", "consume_gold", "consume_num",
+                          "unit_material_id", "material_id", "material_count", "material_type"})
+
+
+def _table_rows(c: sqlite3.Connection, table: str) -> list[dict]:
+    """整张表（按列名取；表不在返回空）。"""
+    try:
+        cur = c.execute(f"select * from '{table}'")
+    except sqlite3.Error:
+        return []
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def _canon(rows: list[dict], skip: frozenset = FP_SKIP_COLS, keep: tuple[str, ...] | None = None) -> list[str]:
+    out = []
+    for r in rows:
+        items = sorted((k, r[k]) for k in r if (k in keep if keep is not None else k not in skip))
+        out.append(json.dumps(items, ensure_ascii=False, sort_keys=True, default=str))
+    return sorted(out)
+
+
+def _digest(parts: list) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+
+
+def unit_fingerprints(c: sqlite3.Connection) -> dict[int, dict[str, str]]:
+    """每个玩家角色的资料指纹：{角色: {部分: 摘要}}。部分见 FP_PARTS：
+    base 属性（unit_data 里和战斗有关的几列 + 各星级的属性和成长）、skills 技能（全部技能的数值和动作，含专武带来的技能变化、六星的技能）、
+    ue 专武（专武 1、2 的属性和强化成长）、six 六星（开六星给的属性）、ex EX 槽、npc 黎明界 NPC 版的练度、promo 品级（各品级的装备和属性）。
+    名字、说明、图标这些不算（只改了字不当成变了）。"""
+    def by(rows: list[dict], key: str) -> dict:
+        out: dict = {}
+        for r in rows:
+            out.setdefault(r.get(key), []).append(r)
+        return out
+
+    unit_data = by(_table_rows(c, "unit_data"), "unit_id")
+    rarity = by(_table_rows(c, "unit_rarity"), "unit_id")
+    usd = by(_table_rows(c, "unit_skill_data"), "unit_id")
+    skills = {r["skill_id"]: r for r in _table_rows(c, "skill_data")}
+    actions = {r["action_id"]: r for r in _table_rows(c, "skill_action")}
+    rf = by(_table_rows(c, "unit_skill_data_rf"), "skill_id")
+    ue_map = by(_table_rows(c, "unit_unique_equip") + _table_rows(c, "unit_unique_equipment"), "unit_id")
+    ue_data = by(_table_rows(c, "unique_equipment_data"), "equipment_id")
+    ue_rate = by(_table_rows(c, "unique_equip_enhance_rate") + _table_rows(c, "unique_equipment_enhance_rate"), "equipment_id")
+    six = by(_table_rows(c, "unlock_rarity_6"), "unit_id")
+    ex = by(_table_rows(c, "unit_ex_equipment_slot"), "unit_id")
+    npc_of = by(_table_rows(c, "labyrinth_npc_unit_data"), "unit_id")
+    npc_enh = by(_table_rows(c, "labyrinth_npc_unit_enhance_data"), "enhance_id")
+    promo = by(_table_rows(c, "unit_promotion"), "unit_id")
+    promo_st = by(_table_rows(c, "unit_promotion_status"), "unit_id")
+    promo_bonus = by(_table_rows(c, "promotion_bonus"), "unit_id")
+
+    def skill_rows(sids: set) -> list:
+        seen, todo, rows = set(), list(sids), []
+        while todo:
+            sid = todo.pop()
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            for r in rf.get(sid, []):
+                todo.append(r.get("rf_skill_id"))
+                rows.append(["rf", _canon([r])])
+            sk = skills.get(sid)
+            if sk is None:
+                continue
+            rows.append(["skill", _canon([sk])])
+            for k, v in sk.items():
+                if (k.startswith("action_") or k.startswith("depend_action_")) and v and v in actions:
+                    rows.append(["action", _canon([actions[v]])])
+        return sorted(rows)
+
+    ids = sorted(u for u in set(rarity) | set(npc_of) if isinstance(u, int) and u < 200000)
+    out: dict[int, dict[str, str]] = {}
+    for u in ids:
+        sids = {v for r in usd.get(u, []) for k, v in r.items() if k != "unit_id" and v}
+        ues = sorted({r.get("equip_id") for r in ue_map.get(u, []) if r.get("equip_id")})
+        npc = [_canon(npc_enh.get(r.get("enhance_id"), [])) for r in npc_of.get(u, [])]
+        out[u] = {
+            "base": _digest([_canon(unit_data.get(u, []), keep=UNIT_BATTLE_COLS), _canon(rarity.get(u, []))]),
+            "skills": _digest(skill_rows(sids)),
+            "ue": _digest([[e, _canon(ue_data.get(e, [])), _canon(ue_rate.get(e, []))] for e in ues] +
+                          [_canon(ue_map.get(u, []))]),
+            "six": _digest(_canon(six.get(u, []))),
+            "ex": _digest(_canon(ex.get(u, []))),
+            "npc": _digest(sorted(npc)),
+            "promo": _digest([_canon(promo.get(u, [])), _canon(promo_st.get(u, [])), _canon(promo_bonus.get(u, []))]),
+        }
+    return out
 
 
 def _quests(c: sqlite3.Connection) -> dict[int, Quest]:
