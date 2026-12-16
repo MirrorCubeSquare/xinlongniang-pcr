@@ -30,7 +30,7 @@ IN_ROOT = (("logs", "运行记录和截图、每场战斗的记录"), ("data/lea
 ACCOUNTS = "account*.json"      # data/ 下：每个练度的账号数据（account.json、account_2.json……）、各自的上一份、练度名单 accounts.json
 # 运行环境那个文件夹里要清的
 IN_RT = (("gui_prefs.json", "界面记住的选择"), ("mumu-fallback.json", "MuMu 降级测试开关"),
-         ("touch", "备用触控组件缓存"), ("tmp", "临时文件"), ("sim_cache.sqlite", "模拟结果的缓存"))
+         ("tmp", "临时文件"), ("sim_cache.sqlite", "模拟结果的缓存"))
 SETTINGS = "config/settings.json"
 
 

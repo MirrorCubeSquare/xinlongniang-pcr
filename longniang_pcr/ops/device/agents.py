@@ -1,15 +1,10 @@
-"""按需获取固定版本的设备端程序。下载失败时由输入层选择下一个后端。"""
+"""只读随包提供的设备端触控组件，部署前校验完整性。"""
 from __future__ import annotations
 
 import hashlib
-import tempfile
-import urllib.request
 from pathlib import Path
 
-from longniang_pcr import paths
-
-REVISION = "98ab62be141ccaf25495f1ad6c50c9056af6542e"
-BASE = f"https://raw.githubusercontent.com/MaaAssistantArknights/MaaAssistantArknights/{REVISION}/resource/minitouch"
+AGENTS = Path(__file__).resolve().parent / "agents"
 SHA256 = {
     "arm64-v8a": "a92b6ee71c7f795745e199153b91a5a8115becfc9fe107b1dc043f9ace6ee5bd",
     "armeabi": "d26b8be354a2bafed3b1f0a0baa2393f78f3474ed1ac9c8fca13cb6c20680a3d",
@@ -23,20 +18,7 @@ SHA256 = {
 def program(abi: str) -> Path:
     if abi not in SHA256:
         raise ValueError(f"不支持的触控组件 {abi!r}")
-    folder = paths.runtime_dir() / "touch" / REVISION / abi
-    path = folder / "minitouch"
-    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == SHA256[abi]:
-        return path
-    with urllib.request.urlopen(f"{BASE}/{abi}/minitouch", timeout=8) as response:
-        data = response.read(1 << 20)
-    if hashlib.sha256(data).hexdigest() != SHA256[abi]:
-        raise ValueError(f"{abi} 触控程序校验失败")
-    folder.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as out:
-        tmp = Path(out.name)
-        out.write(data)
-    try:
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    path = AGENTS / abi / "minitouch"
+    if hashlib.sha256(path.read_bytes()).hexdigest() != SHA256[abi]:
+        raise ValueError(f"{abi} 触控程序校验失败，请重新解压完整程序包")
     return path

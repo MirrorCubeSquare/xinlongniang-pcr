@@ -87,21 +87,27 @@ class Fallback(unittest.TestCase):
         self.assertFalse(request("fallback", dict(capture="false", touch=True))["ok"])
         self.assertEqual(FallbackMode.load(), FallbackMode())
 
-    def test_agent_download_and_cache(self):
-        import hashlib
-        import io
+    def test_bundled_agents(self):
         from longniang_pcr.ops.device import agents
-        blob = b"test-only"
-        digest = hashlib.sha256(blob).hexdigest()
-        with patch.dict(agents.SHA256, maatouch=digest), patch.object(agents.urllib.request, "urlopen") as get:
-            get.return_value = io.BytesIO(blob)
-            path = agents.program("maatouch")
-            self.assertEqual(agents.program("maatouch"), path)
-            get.assert_called_once()
+        for abi in ("maatouch", "x86_64", "x86", "arm64-v8a", "armeabi-v7a", "armeabi"):
+            with self.subTest(abi=abi):
+                path = agents.program(abi)
+                self.assertEqual(path, agents.AGENTS / abi / "minitouch")
+
+    def test_invalid_agent_falls_back_offline(self):
+        from pathlib import Path
+        from longniang_pcr.ops.device import agents
+        self.connect.return_value = None
+        with tempfile.TemporaryDirectory() as temp, patch.object(agents, "AGENTS", Path(temp)):
+            path = Path(temp) / "maatouch" / "minitouch"
+            path.parent.mkdir()
             path.write_bytes(b"damaged")
-            get.return_value = io.BytesIO(b"unexpected")
             with self.assertRaises(ValueError):
                 agents.program("maatouch")
+            with self.assertRaises(FileNotFoundError):
+                agents.program("x86_64")
+            self.start.side_effect = lambda adb, size, maa, note: agents.program("maatouch" if maa else "x86_64")
+            self.assertIn("MotionEvent", self.open().describe()["touch"])
             self.assertEqual(path.read_bytes(), b"damaged")
 
     def test_capture_recovers_without_replacing_touch(self):
